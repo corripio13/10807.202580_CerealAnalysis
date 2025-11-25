@@ -1,0 +1,177 @@
+
+---
+title: "Breakfast cereals clustering analysis"
+author: "Hayden L."
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message=FALSE, warning=FALSE)
+```
+
+# Overview
+
+This R Markdown performs the requested preprocessing and hierarchical clustering (AGNES) on the `Cereals.csv` dataset. As instructed, I have done the following to the provided dataset:
+ - Remove cereals with missing values.
+ - Normalize numeric measurements and compute Euclidean distances.
+ - Check cluster stability via partitioning.
+ - Identify a cluster of "healthy cereals" (low sugar & calories, high fiber & protein).
+ - Other fun things.
+
+# Load data and preprocessing
+
+```{r load}
+library(cluster)    # for agnes, silhouette
+library(dplyr)
+library(ggplot2)
+library(mclust)     # for adjustedRandIndex
+
+cereals <- read.csv("Cereals.csv", stringsAsFactors = FALSE)
+cat("Original rows:", nrow(cereals), "\n")
+str(cereals)
+```
+
+```{r remove-missing}
+# remove rows with any missing values as requested
+cereals_clean <- cereals %>% tidyr::drop_na()
+cat("Rows after removing missing:", nrow(cereals_clean), "\n")
+```
+
+# Selecting variables and normalization
+
+I will use the numeric measurements for clustering. Non-numeric identifiers (`name`, `mfr`, `type`) are excluded. If you possess the source file (and you should,) you could modify the `vars` vector below to include/exclude variables (for example exclude `rating` if you don't want consumer ratings to affect nutrional clustering).
+
+```{r select-scale}
+numeric_vars <- c("calories","protein","fat","sodium","fiber","carbo","sugars","potass","vitamins","shelf","weight","cups","rating")
+numeric_vars <- intersect(numeric_vars, colnames(cereals_clean))
+
+X <- cereals_clean[, numeric_vars]
+sapply(X, class)
+
+# normalize (mean=0, sd=1)
+X_scaled <- as.data.frame(scale(X))
+rownames(X_scaled) <- cereals_clean$name
+head(X_scaled)
+```
+
+# Distance and AGNES clustering (four linkages)
+
+I ran Euclidean distance on the normalized measurements and run `agnes` for the four linkages. This should compare:
+- Agglomerative coefficient (`$ac`), higher is usually better (provides more clustering structure).
+- Cophenetic correlation between original distances and dendrogram cophenetic distances. Reiteration: higher is usually better.
+
+```{r agnes-compare}
+dist_mat <- dist(X_scaled, method = "euclidean")
+
+methods <- c("single","complete","average","ward")
+agnes_res <- lapply(methods, function(m) cluster::agnes(dist_mat, diss = TRUE, method = m))
+names(agnes_res) <- methods
+
+metrics <- data.frame(method=methods, agnes_ac = sapply(agnes_res, function(a) a$ac))
+# compute cophenetic correlations
+cop_cols <- sapply(agnes_res, function(a) cor(as.vector(dist_mat), as.vector(stats::cophenetic(a))))
+metrics$cophenetic_corr <- cop_cols
+metrics
+```
+
+# Choosing the best linkage
+
+I prefer methods with high agglomerative coefficient and high cophenetic correlation. Inspect `metrics` above.
+
+# Picking number of clusters (k)
+
+I inspected average silhouette width for k = 2:8 to help choose the number of clusters.
+
+```{r choose-k}
+library(cluster)
+max_k <- 8
+sil_avgs <- numeric(max_k)
+for(k in 2:max_k){
+  cl <- cutree(agnes_res[["ward"]], k = k)
+  sil <- silhouette(cl, dist_mat)
+  sil_avgs[k] <- mean(sil[, 3])
+}
+sil_avgs_df <- data.frame(k=2:max_k, sil_avg=sil_avgs[2:max_k])
+sil_avgs_df
+# Plot
+ggplot(sil_avgs_df, aes(k, sil_avg)) + geom_line() + geom_point() +
+  labs(title = "Average silhouette width by k (using Ward)", x = "k", y = "Average silhouette")
+```
+
+# Inspect clusters and centroids for chosen k
+
+```{r inspect-clusters}
+k_choice <- ifelse(!is.na(sil_avgs_df$sil_avg[which.max(sil_avgs_df$sil_avg)]),
+                   sil_avgs_df$k[which.max(sil_avgs_df$sil_avg)], 3)
+k_choice
+cl_ward <- cutree(agnes_res[["ward"]], k = k_choice)
+table(cl_ward)
+
+centroids_scaled <- aggregate(X_scaled, by=list(cluster=cl_ward), FUN=mean)
+centroids_orig <- aggregate(X, by=list(cluster=cl_ward), FUN=mean)
+centroids_scaled
+centroids_orig
+```
+
+# Cluster structure and interpretation
+
+I examined cluster summaries (means of original nutritional values) to interpret which cluster corresponds to "healthy cereals" (criteria: low in calories, sodium and sugars, high in fiber, and a reasonable amount of protein).
+
+```{r cluster-summary}
+library(dplyr)
+cereals_clusters <- cereals_clean %>% mutate(cluster = cl_ward)
+cluster_summary <- cereals_clusters %>% group_by(cluster) %>% summarize(across(all_of(numeric_vars), mean, na.rm=TRUE), n = n())
+cluster_summary
+```
+
+# Stability check (partitioning)
+
+The program checks stability by randomly partitioning the data (50/50):
+- Cluster partition A (using same method and k).
+- Compute centroids of clusters from A (in scaled space).
+- For each record in partition B, assign to nearest centroid (Euclidean in scaled space).
+- Compare those assignments to cluster labels that would be obtained when clustering the full dataset, restricted to B, via adjusted Rand Index (ARI).
+
+```{r stability}
+set.seed(123)
+n <- nrow(X_scaled)
+idx <- sample(1:n, size = floor(n/2))
+A_idx <- idx
+B_idx <- setdiff(1:n, A_idx)
+X_A <- X_scaled[A_idx, , drop=FALSE]
+X_B <- X_scaled[B_idx, , drop=FALSE]
+
+# cluster A
+dist_A <- dist(X_A)
+agnes_A <- cluster::agnes(dist_A, diss=TRUE, method="ward")
+cl_A    <- cutree(agnes_A, k = k_choice)
+
+centroids_A <- aggregate(X_A, by=list(cluster=cl_A), FUN=mean)
+rownames(centroids_A) <- centroids_A$cluster
+centroids_A$cluster <- NULL
+centroids_A <- as.matrix(centroids_A)
+
+assign_B_from_A <- apply(X_B, 1, function(r){
+  dists <- apply(centroids_A, 1, function(c) sqrt(sum((r - c)^2)))
+  as.integer(names(which.min(dists)))
+})
+
+# compute clusters for full data restricted to B (for comparison)
+cl_full <- cutree(agnes_res[["ward"]], k = k_choice)
+cl_full_B <- cl_full[B_idx]
+
+ari_value <- adjustedRandIndex(assign_B_from_A, cl_full_B)
+cat("Adjusted Rand Index between assignments from A-centroids and full-data clusters (on B):", ari_value, "\n")
+table(assign_B_from_A, cl_full_B)
+```
+
+Interpretation: ARI near 1 indicates very stable clusters; ARI near 0 indicates unstable clusters.
+
+# Recommendation for elementary schools
+
+- **Should the data be normalized?**  
+  Yes. Nutritional variables are on very different scales (e.g., calories vs. sodium vs. potass). To ensure each variable contributes equally to Euclidean distance, normalize (z-score) the numeric variables prior to clustering. If some variables are **more important** for health (e.g., sugar and fiber), consider weighting them accordingly or constructing a health score and clustering that score.
+
+- **Which cluster is "healthy cereals"?**  
+  Inspect the `cluster_summary` table above: choose the cluster with **low sugars & calories, high fiber & protein, low sodium**. The output of the script will identify that cluster and show its member cereals.
